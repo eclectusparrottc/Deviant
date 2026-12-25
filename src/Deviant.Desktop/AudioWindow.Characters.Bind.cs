@@ -30,16 +30,26 @@ public partial class AudioWindow
         var options = new FbxGeometryExportOptions(Overwrite: true, MediaPackaging: FbxMediaPackaging.Embedded);
         var result = await WithCharacterContainerAsync(owner, binding, snapshot.MemoryBudget, async (container, cancellation) =>
         {
+            charactersView.ReportExportStage(5, "Reading the model");
             using var rig = await AcquireCharacterRigAsync(container, binding, cancellation);
             using var source = NativeModelBindFbxInputs.Create(container, mesh, rig, snapshot.MemoryBudget, cancellation);
+            charactersView.ReportExportStage(10, CharactersView.ChoosingFileStage);
             var path = PickCharacterFbxPath();
             if (path is null) throw new OperationCanceledException(cancellation);
+            charactersView.ReportExportStage(15, "Preparing");
             VerifyCharacterPoseSelection(owner, navigation, selected, binding, detail, cancellation);
             var selection = new NativeModelFbxExportSelection(mesh.Key, mesh.Identity, mesh.GroupIndex, detail.LodOrdinal,
                 new(mesh.Identity, mesh.Key, detail.LodOrdinal, mesh.GroupIndex));
-            return await new NativeModelFbxExportCoordinator().ExportAsync(snapshot, selected.Revision, selection,
-                (sourceMesh, sharedBudget, ct) => models.CreateFbxMaterialInputsAsync(container, binding.CatalogIdentity,
-                    sourceMesh, snapshot.Materials, ct, options, bakeCache: new MaterialBakeCache(cache)),
+            var report = await new NativeModelFbxExportCoordinator().ExportAsync(snapshot, selected.Revision, selection,
+                async (sourceMesh, sharedBudget, ct) =>
+                {
+                    var inputs = await models.CreateFbxMaterialInputsAsync(container, binding.CatalogIdentity,
+                        sourceMesh, snapshot.Materials, ct, options, bakeCache: new MaterialBakeCache(cache),
+                        progress: new InlineProgress<(int Completed, int Total)>(value => charactersView.ReportExportStage(
+                        15 + 70.0 * value.Completed / Math.Max(1, value.Total), $"Textures: material {value.Completed + 1} of {value.Total}")));
+                    charactersView.ReportExportStage(85, "Writing the file");
+                    return inputs;
+                },
                 ct => { ct.ThrowIfCancellationRequested(); container.EnsureUnchanged(); rig.EnsureUnchanged(); return Task.CompletedTask; },
                 owner.Snapshot.SourceRoot, path, options, cancellation,
                 (sourceMesh, sharedBudget, ct) =>
@@ -47,6 +57,8 @@ public partial class AudioWindow
                     ct.ThrowIfCancellationRequested();
                     return Task.FromResult(source);
                 });
+            charactersView.ReportExportSaved(path);
+            return report;
         }, token);
         VerifyCharacterPoseSelection(owner, navigation, selected, binding, detail, token);
         if (result.Losses.Count > 0) charactersView.SetStatus($"Exported with {result.Losses.Count:N0} notices. See Advanced.");
@@ -63,8 +75,10 @@ public partial class AudioWindow
         using var retained = snapshot.AcquireLease();
         if (snapshot.Meshes.Values.Any(mesh => mesh.SkinAttributes is not null))
             throw new InvalidOperationException("The model contains skin data, but its rig is unavailable.");
+        charactersView.ReportExportStage(10, CharactersView.ChoosingFileStage);
         var path = PickCharacterFbxPath();
         if (path is null) throw new OperationCanceledException(token);
+        charactersView.ReportExportStage(15, "Preparing");
         var models = nativeModels ?? throw new InvalidOperationException("The model loader is unavailable.");
         var options = new FbxGeometryExportOptions(Overwrite: true, MediaPackaging: FbxMediaPackaging.Embedded);
         var report = await WithCharacterContainerAsync(owner, binding, snapshot.MemoryBudget, async (container, cancellation) =>
@@ -73,6 +87,7 @@ public partial class AudioWindow
                 (mesh, ct) => models.CreateFbxMaterialInputsAsync(container, binding.CatalogIdentity, mesh, snapshot.Materials, ct, options,
                     bakeCache: new MaterialBakeCache(cache)),
                 ct => { ct.ThrowIfCancellationRequested(); container.EnsureUnchanged(); return Task.CompletedTask; }, options: options, token: cancellation), token);
+        charactersView.ReportExportSaved(path);
         VerifyCharacterPoseSelection(owner, navigation, selected, binding, detail, token);
         charactersView.SetExportDetails(string.Join(Environment.NewLine, report.Losses.Select(loss => loss.Detail)));
     }

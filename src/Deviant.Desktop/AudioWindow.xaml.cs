@@ -978,6 +978,8 @@ public partial class AudioWindow : Window, IAssetNavigator
         if (closeApproved) return;
         e.Cancel = true;
         if (closingInProgress) return;
+        if (charactersView.IsExporting && MessageBox.Show(this, "An export is still running. Close and lose it?",
+                "Export running", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         closingInProgress = true;
         try { await CloseOwnedResourcesAsync(); }
         catch (Exception error) { RecordCloseFailure("Window", error); }

@@ -18,6 +18,50 @@ public partial class CharactersView
     private CancellationTokenSource? exportCancellation;
     private long exportGeneration;
     private int exportDrainDepth;
+    private WorkflowDiagnosticOperation? exportLog;
+    private System.Windows.Threading.DispatcherTimer? exportTimer;
+    private System.Diagnostics.Stopwatch? exportClock;
+    private string exportStage = "";
+    private double exportPercent;
+    private string? exportSavedPath;
+    private bool exportMessagePinned;
+
+    public const string ChoosingFileStage = "Choose where to save";
+    public bool IsExporting => exportCancellation is not null;
+
+    /// <summary>Reports a stage of the running export. Safe to call from a worker thread.</summary>
+    public void ReportExportStage(double percent, string stage)
+    {
+        if (!Dispatcher.CheckAccess()) { _ = Dispatcher.BeginInvoke(() => ReportExportStage(percent, stage)); return; }
+        if (exportCancellation is null) return;
+        exportPercent = Math.Clamp(percent, 0, 100); exportStage = stage;
+        exportLog?.Progress(stage, (long)exportPercent, 100, "percent");
+        ShowExportProgress();
+    }
+
+    /// <summary>Records that the file exists, so a later selection change cannot report the export as cancelled.</summary>
+    public void ReportExportSaved(string path) => exportSavedPath = path;
+
+    private void ShowExportProgress()
+    {
+        if (exportCancellation is null || ExportStatus is null) return;
+        ExportProgress.Visibility = Visibility.Visible; ExportProgress.Value = exportPercent;
+        var elapsed = exportClock?.Elapsed ?? TimeSpan.Zero;
+        ExportStatus.Text = $"{exportPercent:0}% · {exportStage} · {(int)elapsed.TotalMinutes}:{elapsed.Seconds:00}";
+    }
+
+    private void FinishExport(string message, Exception? error = null, bool completed = false)
+    {
+        exportTimer?.Stop(); exportTimer = null; exportClock?.Stop();
+        if (ExportProgress is not null) ExportProgress.Visibility = Visibility.Collapsed;
+        if (ExportStatus is not null) ExportStatus.Text = message;
+        exportMessagePinned = true;
+        var log = exportLog; exportLog = null;
+        if (log is null) return;
+        if (error is not null) log.Fail(error, error is ArchiveException archive ? archive.Code : null);
+        else { log.Progress(completed ? "Saved" : message); if (completed) log.Complete(); }
+        log.Dispose();
+    }
 
     /// <summary>Exports only the currently selected, uniquely resolved model detail level.</summary>
     public Func<AssetDescriptor, CharacterModelBindingResult, CharacterMeshLodBinding,
@@ -27,7 +71,7 @@ public partial class CharactersView
         set
         {
             if (ReferenceEquals(exportProvider, value)) return;
-            CancelExport();
+            CancelExport("the workspace changed");
             exportProvider = value;
             RefreshExportAvailability();
         }
@@ -49,16 +93,24 @@ public partial class CharactersView
             CancelExportButton.Visibility = exportCancellation is null ? Visibility.Collapsed : Visibility.Visible;
             CancelExportButton.IsEnabled = exportCancellation is { IsCancellationRequested: false };
         }
+        if (ResultsPaging is null) return; // Controls below are still being created.
+        // A stray click must not replace the model that is being written.
+        var idle = exportCancellation is null;
+        Entries.IsEnabled = CharacterVariants.IsEnabled = ModelContexts.IsEnabled = BrowserMode.IsEnabled =
+            BrowserSort.IsEnabled = Search.IsEnabled = IndexMoreButton.IsEnabled = ResultsPaging.IsEnabled = idle;
+        ModelChoicesPanel.IsEnabled = idle;
     }
 
-    /// <summary>Cancels the current request and clears its status without affecting a later selection.</summary>
-    public void CancelExport()
+    /// <summary>Stops the current request and says why. The message stays until the next export.</summary>
+    public void CancelExport(string reason = "the selected model changed")
     {
         ++exportGeneration;
         var cancellation = exportCancellation;
         exportCancellation = null;
         cancellation?.Cancel();
-        if (ExportStatus is not null) ExportStatus.Text = "";
+        if (cancellation is not null) FinishExport(exportSavedPath is { } saved ? "Export complete.\n" + saved :
+            $"Export stopped because {reason}. No file was saved.", completed: exportSavedPath is not null);
+        else if (!exportMessagePinned && ExportStatus is not null) ExportStatus.Text = "";
         RefreshExportAvailability();
     }
 
@@ -67,7 +119,7 @@ public partial class CharactersView
         Interlocked.Increment(ref exportDrainDepth);
         try
         {
-            CancelExport();
+            CancelExport("you left this page or closed the program");
             while (exportTasks.Count > 0)
             {
                 var pending = exportTasks.ToArray();
@@ -97,11 +149,17 @@ public partial class CharactersView
             return;
         }
 
-        CancelExport();
+        CancelExport("another export started");
         var version = ++exportGeneration;
         var request = new CancellationTokenSource();
         exportCancellation = request;
-        if (ExportStatus is not null) ExportStatus.Text = "Exporting…";
+        exportSavedPath = null; exportMessagePinned = false;
+        exportLog = WorkflowDiagnostics.Begin("Characters.Export", descriptor.Identity.Key);
+        exportClock = System.Diagnostics.Stopwatch.StartNew();
+        exportTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        exportTimer.Tick += (_, _) => ShowExportProgress();
+        exportTimer.Start();
+        ReportExportStage(0, "Starting");
         RefreshExportAvailability();
         var task = ExportSelectionAsync(version, descriptor, binding, lod, provider, request);
         exportTasks.Add(task);
@@ -122,25 +180,26 @@ public partial class CharactersView
         try
         {
             await provider(descriptor, binding, lod, request.Token);
-            if (IsCurrentExport(version, descriptor, binding, lod, provider, request, includeCancellation: true) && ExportStatus is not null)
-                ExportStatus.Text = request.IsCancellationRequested ? "Export cancelled." : "Export complete.";
+            if (!ReferenceEquals(exportCancellation, request)) return;
+            FinishExport("Export complete." + (exportSavedPath is { } saved ? "\n" + saved : ""), completed: true);
         }
         catch (OperationCanceledException)
         {
-            if (IsCurrentExport(version, descriptor, binding, lod, provider, request, includeCancellation: true) && ExportStatus is not null)
-                ExportStatus.Text = "Export cancelled.";
+            // CancelExport already reported the reason when it released this request.
+            if (!ReferenceEquals(exportCancellation, request)) return;
+            FinishExport(exportSavedPath is { } saved ? "Export complete.\n" + saved :
+                request.IsCancellationRequested ? "Export cancelled. No file was saved." :
+                exportStage == ChoosingFileStage ? "No location was chosen. No file was saved." :
+                "Export stopped because the model list or preview was refreshed. No file was saved. Preview the model and try again.",
+                completed: exportSavedPath is not null);
         }
         catch (Exception error)
         {
-            WorkflowDiagnostics.Failure("Characters.Export", error, descriptor.Identity.Key);
-            if (IsCurrentExport(version, descriptor, binding, lod, provider, request, includeCancellation: true))
-            {
-                if (ExportStatus is not null)
-                    ExportStatus.Text = error is ArchiveException { Code: "AssetMemoryLimit" }
-                        ? "This export exceeds the memory limit."
-                        : "Export failed.";
-                if (Advanced is not null) Advanced.AppendText("\nExport details: " + error.Message);
-            }
+            if (!ReferenceEquals(exportCancellation, request))
+            { WorkflowDiagnostics.Failure("Characters.Export", error, descriptor.Identity.Key); return; }
+            FinishExport((error is ArchiveException { Code: "AssetMemoryLimit" }
+                ? "This export exceeds the memory limit." : "Export failed at: " + exportStage) + "\n" + error.Message, error);
+            if (Advanced is not null) Advanced.AppendText("\nExport details: " + error);
         }
         finally
         {
@@ -150,14 +209,6 @@ public partial class CharactersView
             if (stillCurrent) RefreshExportAvailability();
         }
     }
-
-    private bool IsCurrentExport(long version, AssetDescriptor descriptor, CharacterModelBindingResult binding,
-        CharacterMeshLodBinding lod, Func<AssetDescriptor, CharacterModelBindingResult, CharacterMeshLodBinding, CancellationToken, Task> provider,
-        CancellationTokenSource request, bool includeCancellation = false) => version == exportGeneration &&
-        (includeCancellation || !request.IsCancellationRequested) &&
-        ReferenceEquals(descriptor, SelectedDescriptor) && ReferenceEquals(binding, modelBinding) &&
-        ReferenceEquals(lod, SelectedModelLod) && ReferenceEquals(provider, exportProvider) &&
-        descriptor.Revision == sourceRevision;
 
     private bool CanExportSelection(out AssetDescriptor descriptor, out CharacterModelBindingResult binding,
         out CharacterMeshLodBinding lod)

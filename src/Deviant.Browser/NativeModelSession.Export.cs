@@ -14,7 +14,8 @@ public sealed partial class NativeModelSession
     public async Task<NativeModelFbxMaterialInputs> CreateFbxMaterialInputsAsync(NativeContainerLease container,
         ResourceIdentity catalogIdentity, RenderMesh mesh, IReadOnlyDictionary<ResourceIdentity, RenderMaterial> materials,
         CancellationToken token = default, FbxGeometryExportOptions? options = null, NativeFbxHdrConversion? hdrConversion = null,
-        MaterialBakeCache? bakeCache = null, NativeModelExportPreparationCache? preparationCache = null)
+        MaterialBakeCache? bakeCache = null, NativeModelExportPreparationCache? preparationCache = null,
+        IProgress<(int Completed, int Total)>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(container); ArgumentNullException.ThrowIfNull(catalogIdentity);
         ArgumentNullException.ThrowIfNull(mesh); ArgumentNullException.ThrowIfNull(materials);
@@ -64,9 +65,11 @@ public sealed partial class NativeModelSession
                     if (render.Asset.Bindings.Any(binding => binding.SlotOrdinal == slot)) directTextures.Add(texture);
                 }
             }
+            int progressIndex = 0;
             foreach (var identity in selected)
             {
                 token.ThrowIfCancellationRequested();
+                progress?.Report((progressIndex++, selected.Length));
                 if (!materials.TryGetValue(identity, out var renderMaterial)) continue;
                 var material = renderMaterial.Asset;
                 if (material.Identity != identity || material.Revision != Revision ||

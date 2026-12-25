@@ -122,6 +122,8 @@
                     <Button x:Name="CancelExportButton" Content="Cancel" Visibility="Collapsed"
                             Margin="6,0,0,0" Click="CancelExportClicked" />
                 </WrapPanel>
+                <ProgressBar x:Name="ExportProgress" Height="6" Margin="0,8,0,0" Minimum="0" Maximum="100"
+                             Visibility="Collapsed" AutomationProperties.Name="Export progress" />
                 <TextBlock x:Name="ExportStatus" TextWrapping="Wrap" Margin="0,4,0,0" />
                 <Expander x:Name="NamesExpander" Header="Names" Visibility="Collapsed" Margin="0,8,0,0"
                           AutomationProperties.Name="Recorded model names">
